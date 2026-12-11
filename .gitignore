@@ -1,0 +1,8 @@
+# Lokale Zugangsdaten niemals ins Repository laden
+**/config.h
+.env
+
+# Arduino / Build-Artefakte
+*.bin
+*.elf
+build/
