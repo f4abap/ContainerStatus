@@ -1,0 +1,33 @@
+services:
+  telegraf:
+    image: telegraf:latest
+    container_name: telegraf
+    restart: unless-stopped
+    user: root
+    entrypoint: ["/usr/bin/telegraf"]
+    command: ["--config", "/etc/telegraf/telegraf.conf", "--non-strict-env-handling"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    configs:
+      - source: telegraf_conf
+        target: /etc/telegraf/telegraf.conf
+
+configs:
+  telegraf_conf:
+    content: |
+      [agent]
+        interval = "30s"
+        round_interval = true
+        flush_interval = "30s"
+
+      [[inputs.docker]]
+        endpoint = "unix:///var/run/docker.sock"
+        gather_services = false
+        source_tag = false
+        timeout = "5s"
+
+      [[outputs.influxdb_v2]]
+        urls = ["http://<DEINE_SERVER_IP>:8086"]
+        token = "<DEIN_INFLUXDB_TOKEN>"
+        organization = "<DEINE_ORG>"
+        bucket = "<DEIN_BUCKET>"
