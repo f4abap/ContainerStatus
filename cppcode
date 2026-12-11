@@ -1,0 +1,218 @@
+#if defined(ESP8266)
+  #include <ESP8266WiFi.h>
+  #include <ESP8266HTTPClient.h>
+#elif defined(ESP32)
+  #include <WiFi.h>
+  #include <HTTPClient.h>
+#endif
+
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ================= KONFIGURATION =================
+const char* WIFI_SSID     = "DEIN_WLAN_NAME";
+const char* WIFI_PASSWORD = "DEIN_WLAN_PASSWORT";
+
+const char* INFLUX_URL    = "http://DEINE_SERVER_IP:8086/api/v2/query?org=DEINE_ORG";
+const char* INFLUX_TOKEN  = "DEIN_INFLUXDB_TOKEN";
+const char* INFLUX_BUCKET = "DEIN_BUCKET";
+
+const unsigned long FETCH_INTERVAL = 30000; // Alle 30 Sek. neue Daten von InfluxDB
+const unsigned long SLIDE_INTERVAL = 3000;  // Alle 3 Sek. zum nächsten Container blättern
+// =================================================
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+struct ContainerInfo {
+  String name;
+  String status;
+};
+
+ContainerInfo containers[30]; // Platz für bis zu 30 Container
+int containerCount = 0;
+int currentIndex = 0;
+
+unsigned long lastFetch = 0;
+unsigned long lastSlide = 0;
+
+void fetchContainers() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClient client;
+  HTTPClient http;
+  http.begin(client, INFLUX_URL);
+  http.addHeader("Authorization", String("Token ") + INFLUX_TOKEN);
+  http.addHeader("Content-Type", "application/vnd.flux");
+  http.addHeader("Accept", "application/csv");
+
+  // Flux-Abfrage: holt den aktuellsten Status (running/exited) pro Container der letzten 2 Min.
+  String fluxQuery =
+    "from(bucket: \"" + String(INFLUX_BUCKET) + "\") "
+    "|> range(start: -2m) "
+    "|> filter(fn: (r) => r._measurement == \"docker_container_status\" and r._field == \"container_status\") "
+    "|> last() "
+    "|> keep(columns: [\"container_name\", \"_value\"])";
+
+  int httpCode = http.POST(fluxQuery);
+
+  if (httpCode == 200) {
+    String payload = http.getString();
+    int newCount = 0;
+    int colName = -1;
+    int colVal = -1;
+
+    int start = 0;
+    while (start < payload.length() && newCount < 30) {
+      int end = payload.indexOf('\n', start);
+      if (end == -1) end = payload.length();
+      String line = payload.substring(start, end);
+      line.trim();
+      start = end + 1;
+
+      if (line.length() == 0 || line.startsWith("#")) continue;
+
+      // CSV-Zeile in Spalten zerlegen
+      String cols[10];
+      int cIdx = 0;
+      int pStart = 0;
+      while (pStart <= line.length() && cIdx < 10) {
+        int comma = line.indexOf(',', pStart);
+        if (comma == -1) comma = line.length();
+        cols[cIdx++] = line.substring(pStart, comma);
+        pStart = comma + 1;
+      }
+
+      // Header-Zeile erkennen
+      if (colName == -1) {
+        for (int i = 0; i < cIdx; i++) {
+          if (cols[i] == "container_name") colName = i;
+          if (cols[i] == "_value") colVal = i;
+        }
+        continue;
+      }
+
+      if (colName >= 0 && colVal >= 0 && cIdx > max(colName, colVal)) {
+        containers[newCount].name = cols[colName];
+        containers[newCount].status = cols[colVal];
+        newCount++;
+      }
+    }
+
+    if (newCount > 0) {
+      containerCount = newCount;
+      if (currentIndex >= containerCount) currentIndex = 0;
+    }
+  } else {
+    Serial.printf("InfluxDB Fehler: %d\n", httpCode);
+  }
+  http.end();
+}
+
+void drawScreen() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+
+  if (containerCount == 0) {
+    display.setTextSize(1);
+    display.setCursor(0, 20);
+    display.println("Warte auf Daten");
+    display.println("von InfluxDB...");
+    display.display();
+    return;
+  }
+
+  ContainerInfo c = containers[currentIndex];
+
+  // Kopfzeile: DOCKER + Fortschritt [1/8]
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print("DOCKER");
+  String counter = String(currentIndex + 1) + "/" + String(containerCount);
+  display.setCursor(128 - (counter.length() * 6), 0);
+  display.print(counter);
+  display.drawLine(0, 10, 128, 10, SSD1306_WHITE);
+
+  // Mitte: Container-Name (groß, bei langen Namen automatisch kleiner)
+  String dispName = c.name;
+  if (dispName.length() <= 10) {
+    display.setTextSize(2);
+    display.setCursor(0, 20);
+  } else {
+    display.setTextSize(1);
+    display.setCursor(0, 24);
+    if (dispName.length() > 21) dispName = dispName.substring(0, 20) + ".";
+  }
+  display.print(dispName);
+
+  // Unten: Status-Balken (invertiert bei "running", sonst Warnung)
+  String st = c.status;
+  st.toUpperCase();
+  if (c.status == "running") {
+    display.fillRect(0, 48, 128, 16, SSD1306_WHITE);
+    display.setTextColor(SSD1306_BLACK);
+    display.setTextSize(1);
+    display.setCursor(38, 52);
+    display.print("RUNNING");
+  } else {
+    display.drawRect(0, 48, 128, 16, SSD1306_WHITE);
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(10, 52);
+    display.print("! " + st);
+  }
+
+  display.display();
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Falls du ESP32-C3 nutzt, ggf. Wire.begin(8, 9); aktivieren:
+  #if defined(ESP32)
+    Wire.begin(8, 9);
+  #else
+    Wire.begin();
+  #endif
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED nicht gefunden (Adresse 0x3C prüfen!)");
+    for (;;);
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 24);
+  display.println("Verbinde WLAN...");
+  display.display();
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(400);
+  }
+
+  fetchContainers();
+  lastFetch = millis();
+  drawScreen();
+  lastSlide = millis();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastFetch >= FETCH_INTERVAL) {
+    fetchContainers();
+    lastFetch = now;
+  }
+
+  if (now - lastSlide >= SLIDE_INTERVAL) {
+    if (containerCount > 0) {
+      currentIndex = (currentIndex + 1) % containerCount;
+    }
+    drawScreen();
+    lastSlide = now;
+  }
+}
